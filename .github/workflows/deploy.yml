@@ -13,7 +13,7 @@ name: Deploy (Reusable)
 #     repo. Callers pass only: environment, image_tag, target.
 #   - No account IDs, ARNs, or credentials are written here. Sensitive values
 #     come from repository or organisation vars/secrets (OIDC_ROLE_ARN,
-#     INFRA_TOKEN). The cross-account role is not one of them: the provider
+#     INFRA_TOKEN, LINEAR_ACCESS_KEY). The cross-account role is not one of them: the provider
 #     Terragrunt generates assumes it, so it is defined in the infra repo.
 
 on:
@@ -43,6 +43,14 @@ on:
         description: >
           Read access to the infra repository, cloned before terragrunt runs.
           A manual dispatch reads it from this repository instead.
+        required: false
+
+      LINEAR_ACCESS_KEY:
+        description: >
+          Access key of the Linear `SymAssit Pipeline`, used only by the
+          linear-release job, which runs only for a manual production deploy.
+          Callers do not pass it: a manual dispatch reads it from this
+          repository.
         required: false
 
   workflow_dispatch:
@@ -347,3 +355,81 @@ jobs:
           echo "### Deployed \`${{ matrix.stack }}\` to \`${{ env.ENV_NAME }}\`" >> $GITHUB_STEP_SUMMARY
           echo "- **Image tag:** \`${{ inputs.image_tag }}\`" >> $GITHUB_STEP_SUMMARY
           echo "- **Stack:** \`${{ env.INFRA_BASE_PATH }}/${{ env.ENV_NAME }}/${{ matrix.stack }}\`" >> $GITHUB_STEP_SUMMARY
+
+  # DEVSYM-1379. Marks the week's Linear release of the `SymAssit Pipeline` as Released after
+  # a production deploy of a release tag, so nobody moves it by hand; Linear generates the
+  # release notes on completion. The service repositories put it In Progress when they
+  # publish their GitHub Release (`.github/workflows/linear-release.yml` there), so the release
+  # completed here is the one in progress: `complete` with no version targets it.
+  #
+  # The first production deploy of the week completes it, with the date it really shipped. The
+  # deploys of the other services find nothing in progress and only leave a warning. Nothing
+  # here can fail the deploy: the job starts once every stack is applied, and both the job and
+  # its Linear step are continue-on-error.
+  #
+  # Only for a manual production run with a `vX.Y.Z`: the build calls this workflow for dev,
+  # and a `dev-<sha>` or digest in production is not a release.
+  linear-release:
+    name: Mark the Linear release as Released
+    needs: deploy
+    if: >-
+      github.event_name == 'workflow_dispatch'
+      && inputs.environment == 'prod'
+      && needs.deploy.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # The deploy already happened: a failure here (the checkout, the timeout, Linear) must
+    # not turn the run red.
+    continue-on-error: true
+    permissions:
+      contents: read
+    env:
+      IMAGE_TAG: ${{ inputs.image_tag }}
+      HAS_KEY: ${{ secrets.LINEAR_ACCESS_KEY != '' }}
+    steps:
+      - name: Decide whether this deploy ships a release
+        id: gate
+        run: |
+          if [[ ! "$IMAGE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::notice::'$IMAGE_TAG' is not a release tag: the Linear release is not touched."
+            echo "ship=false" >>"$GITHUB_OUTPUT"
+          elif [ "$HAS_KEY" != "true" ]; then
+            echo "::warning::LINEAR_ACCESS_KEY is not set in this repository: mark the Linear release as Released by hand."
+            echo "ship=false" >>"$GITHUB_OUTPUT"
+          else
+            echo "ship=true" >>"$GITHUB_OUTPUT"
+          fi
+
+      # The CLI runs inside a git clone; `complete` scans no commits, so one commit is enough.
+      - uses: actions/checkout@v4
+        if: steps.gate.outputs.ship == 'true'
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Complete the release in progress
+        if: steps.gate.outputs.ship == 'true'
+        id: complete
+        continue-on-error: true
+        uses: linear/linear-release-action@v0
+        with:
+          access_key: ${{ secrets.LINEAR_ACCESS_KEY }}
+          command: complete
+          links: |
+            Production deploy ${{ inputs.target }} ${{ inputs.image_tag }}=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+      - name: Summary
+        if: steps.gate.outputs.ship == 'true'
+        env:
+          OUTCOME: ${{ steps.complete.outcome }}
+          RELEASE_NAME: ${{ steps.complete.outputs.release-name }}
+          RELEASE_URL: ${{ steps.complete.outputs.release-url }}
+        run: |
+          if [ "$OUTCOME" = "success" ]; then
+            echo "### Linear release \`$RELEASE_NAME\` marked as Released" >>"$GITHUB_STEP_SUMMARY"
+            echo "$RELEASE_URL" >>"$GITHUB_STEP_SUMMARY"
+          else
+            msg="No Linear release was completed (none in progress, or the call failed: see the step log). Expected on the second and third deploy of the week."
+            echo "::warning::$msg"
+            echo "### $msg" >>"$GITHUB_STEP_SUMMARY"
+          fi
